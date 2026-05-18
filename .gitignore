@@ -1,0 +1,29 @@
+# Build artifacts
+/build/
+/bin/
+/obj/
+*.o
+*.obj
+*.exe
+*.elf
+*.map
+
+# IDE and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Third-party packages
+packag-*/
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Temp
+tmp/
