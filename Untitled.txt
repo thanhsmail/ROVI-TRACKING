@@ -1,0 +1,1250 @@
+
+#include "simcom_api.h"
+#include "simcom_common.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "simcom_tcpip.h" // Thư viện TCP/IP
+
+/* Các trạng thái của TCP State Machine */
+typedef enum {
+    STATE_INIT = 1,
+    STATE_CONNECT = 2,
+    STATE_LOGIN = 3,
+    STATE_TRACKING = 4,
+    STATE_ERROR_RETRY = 5
+} NasaState_t;
+
+/* Biến toàn cục quản lý máy trạng thái TCP */
+static NasaState_t s_nasaState = STATE_INIT;
+static INT32 s_tcpSocketFd = -1;
+static uint32_t s_messageIdNum = 1;
+
+/* Số lượng tick hệ thống mỗi giây */
+#define SC_TICKS_PER_SECOND       200
+/* Khoảng thời gian tính bằng giây cho task báo cáo NASA */
+#define NASA_REPORT_PERIOD_SEC    10
+
+/*
+ * Thứ tự nguồn thời gian thực (ưu tiên nhanh, đúng theo từng kênh):
+ *  1) NITZ / RTC dia phuong — mạng đã gắn múi (sAPI_GetSysLocalTime sau CTZU).
+ *  2) GNSS — +CGPSINFO: ngày/giờ coi là UTC; không áp NASA_NTP_TIMEZONE_PARAM.
+ *     NASA_GNSS_UTC_OFFSET_HOURS: 0 = giữ UTC trong chuỗi NASA; 7 = giờ VN trong chuỗi (tách biệt NTP).
+ *  3) NTP — đã cấu hình múi qua NASA_NTP_TIMEZONE_PARAM + GetSysLocalTime.
+ */
+#define NASA_NTP_SERVER           "pool.ntp.org"
+/* Tham số múi cho luồng NTP (28 = UTC+7 theo bước 15 phút SDK) — không áp vào parse GNSS */
+#define NASA_NTP_TIMEZONE_PARAM   28
+/* 0 = UTC thuần trong chuỗi khi chọn GNSS; 7 = cộng giờ VN vào chuỗi NASA (không dùng tham số múi NTP). */
+#define NASA_GNSS_UTC_OFFSET_HOURS  7
+/* Nếu URC GNSS cũ hơn N giây thì không dùng làm nguồn thời gian (chuyển NTP nhanh hơn). */
+#define NASA_GNSS_TIME_MAX_AGE_SEC  120
+
+/* Thời gian chờ MsgQRecv tính bằng mili giây (120000ms = 2 phút) */
+#define NASA_NTP_MSGQ_WAIT_MS       120000u
+/* Khoảng thời gian thử lại giữa các lần dong bộ NTP theo tick OS (30 giây) */
+#define NASA_NTP_RETRY_INTERVAL     (200 * 30)
+/* Số lần thử tối đa để dong bộ NTP */
+#define NASA_NTP_MAX_ATTEMPTS       3
+/* Giá trị để bật NITZ (Network Identity and Time Zone) */
+#define NASA_NITZ_ENABLE_VALUE      1
+
+/* Chuỗi biển số xe */
+static char s_licensePlate[24] = "51A-12345";
+
+/* Các giá trị GNSS mới nhất được thu thập từ URC (Unsolicited Result Code) */
+/* Vĩ độ mới nhất từ GNSS */
+static double s_lastLat = 0.0;
+/* Kinh độ mới nhất từ GNSS */
+static double s_lastLon = 0.0;
+/* Tốc độ mới nhất tính bằng km/h từ GNSS */
+static double s_lastSpeedKph = 0.0;
+/* Hướng mới nhất tính bằng độ từ GNSS */
+static double s_lastHeadingDeg = 0.0;
+/* Số vệ tinh mới nhất từ GNSS */
+static int s_lastSatellites = 0;
+/* Tổng quãng đường đã đi tính bằng km (ước tính) */
+static double s_totalKm = 0.0;
+/* Tick khi nhận được GNSS fix cuối cùng */
+static uint32_t s_lastFixTick = 0;
+/* Cấu trúc thời gian GNSS cuối cùng (UTC theo field +CGPSINFO, chưa cộng offset) */
+static SCsysTime_t s_lastGnssTime = {0};
+/* Tick khi cập nhật thời gian GNSS cuối cùng */
+static uint32_t s_lastGnssTimeTick = 0;
+/* Cờ cho biết có thời gian GNSS không */
+static int s_hasGnssTime = 0;
+/* Cờ cho biết dong bộ NTP có thành công không */
+static int s_ntpSyncOk = 0;
+/* Cờ cho biết NITZ có được bật không */
+static int s_nitzEnabled = 0;
+
+/* Hàng đợi thông điệp để xử lý URC GNSS */
+static sMsgQRef s_gnssUrcMsgQ = NULL;
+/* Tham chiếu task cho listener URC GNSS */
+static sTaskRef s_gnssUrcTaskRef = NULL;
+/* Bộ nhớ stack cho task URC GNSS */
+static UINT8 s_gnssUrcTaskStack[1024 * 3];
+
+/* Các frame đầu ra được yêu cầu bởi người dùng */
+/* Bộ đệm frame đăng nhập */
+static char login[320] = {0};
+/* Bộ đệm frame theo dõi */
+static char tracking[320] = {0};
+
+/* Kiểu con trỏ hàm cho điểm vào ứng dụng */
+typedef void (*app_t)(void *argv);
+/* Cấu trúc cho mục đăng ký ứng dụng */
+typedef struct
+{
+    app_t app_entry; /* Con trỏ đến hàm điểm vào ứng dụng */
+} appRegItem_t;
+
+/* Thuộc tính để đặt đăng ký ứng dụng trong section cụ thể */
+#define _appRegTable_attr_ __attribute__((unused, section(".appRegTable")))
+
+/* Hàng đợi thông điệp cho dong bộ NTP */
+static sMsgQRef s_ntpMsgQ = NULL;
+
+/*
+ * Tính checksum của bộ đệm bằng cách cộng tất cả các byte.
+ * @param buffer Con trỏ đến bộ đệm
+ * @param length Độ dài của bộ đệm
+ * @return Checksum đã tính
+ */
+static uint32_t Buffer_GetChecksum(const uint8_t *buffer, uint32_t length)
+{
+    uint32_t checksum = 0;
+    uint32_t i;
+
+    for (i = 0; i < length; i++)
+    {
+        checksum += buffer[i];
+    }
+    return checksum;
+}
+
+/*
+ * Hàm phân tích phản hồi từ Server (Parser)
+ * @param response Chuỗi nhận được từ server
+ * @return 1 nếu xác nhận Login thành công (!NASA,1,1), 0 nếu lỗi hoặc phản hồi khác
+ */
+static int NASA_Response_Parser(const char *response)
+{
+    const char *star;
+    uint32_t len;
+    uint32_t calcSum;
+    uint32_t recvSum;
+
+    if (response == NULL) return 0;
+
+    // Tìm dấu '*' phân cách checksum
+    star = strchr(response, '*');
+    if (star == NULL) {
+        sAPI_Debug("[Parser] Error: '*' not found");
+        return 0;
+    }
+
+    len = (uint32_t)(star - response);
+    calcSum = Buffer_GetChecksum((const uint8_t *)response, len);
+    recvSum = strtoul(star + 1, NULL, 10);
+
+    if (calcSum != recvSum) {
+        sAPI_Debug("[Parser] Checksum Error! Calc: %lu, Recv: %lu", (unsigned long)calcSum, (unsigned long)recvSum);
+        return 0;
+    }
+
+    // Kiểm tra bản tin phản hồi login
+    // Ví dụ "!NASA,1,1" -> Login thành công
+    if (strstr(response, "!NASA,1,1") != NULL) {
+        sAPI_Debug("[Parser] Login successful (!NASA,1,1)");
+        return 1;
+    }
+
+    sAPI_Debug("[Parser] Valid response but not Login confirmation");
+    return 0;
+}
+
+/*
+ * Lấy số tick hiện tại của hệ thống.
+ * @return Số tick hiện tại
+ */
+static uint32_t GetTickNow(void)
+{
+    return (uint32_t)sAPI_GetTicks();
+}
+
+static int IsLeapYearInt(int y)
+{
+    return (((y % 4) == 0) && ((y % 100) != 0)) || ((y % 400) == 0);
+}
+
+static int DaysInMonthInt(int y, int m)
+{
+    static const int dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int d;
+
+    if ((m < 1) || (m > 12))
+    {
+        return 31;
+    }
+    d = dim[m - 1];
+    if ((m == 2) && IsLeapYearInt(y))
+    {
+        d = 29;
+    }
+    return d;
+}
+
+/*
+ * Cộng/trừ số giờ trên lịch (năm-tháng-ngày-giờ). Dùng khi chuyển UTC GNSS -> dia phuong cho chuỗi NASA.
+ */
+static void AddHoursToSysTime(SCsysTime_t *t, int deltaHours)
+{
+    int i;
+    int dim;
+
+    if ((t == NULL) || (deltaHours == 0))
+    {
+        return;
+    }
+
+    if (deltaHours > 0)
+    {
+        for (i = 0; i < deltaHours; i++)
+        {
+            t->tm_hour++;
+            if (t->tm_hour < 24)
+            {
+                continue;
+            }
+            t->tm_hour = 0;
+            t->tm_mday++;
+            for (;;)
+            {
+                dim = DaysInMonthInt(t->tm_year, t->tm_mon);
+                if (t->tm_mday <= dim)
+                {
+                    break;
+                }
+                t->tm_mday -= dim;
+                t->tm_mon++;
+                if (t->tm_mon > 12)
+                {
+                    t->tm_mon = 1;
+                    t->tm_year++;
+                }
+            }
+        }
+    }
+    else
+    {
+        for (i = 0; i < (-deltaHours); i++)
+        {
+            if (t->tm_hour > 0)
+            {
+                t->tm_hour--;
+                continue;
+            }
+            t->tm_hour = 23;
+            t->tm_mday--;
+            for (;;)
+            {
+                if (t->tm_mday >= 1)
+                {
+                    break;
+                }
+                t->tm_mon--;
+                if (t->tm_mon < 1)
+                {
+                    t->tm_mon = 12;
+                    t->tm_year--;
+                }
+                dim = DaysInMonthInt(t->tm_year, t->tm_mon);
+                t->tm_mday += dim;
+            }
+        }
+    }
+}
+
+/*
+ * Kiểm tra xem ký tự có phải là chữ số (0-9) không.
+ * @param c Ký tự cần kiểm tra
+ * @return 1 nếu là chữ số, 0 nếu không
+ */
+static int IsDigitChar(char c)
+{
+    return (c >= '0') && (c <= '9');
+}
+
+/*
+ * Phân tích hai chữ số từ chuỗi thành số nguyên.
+ * @param s Chuỗi chứa hai chữ số
+ * @return Giá trị số nguyên đã phân tích
+ */
+static int Parse2Digits(const char *s)
+{
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+/*
+ * Phân tích ngày và giờ từ các token URC thành cấu trúc SCsysTime_t.
+ * Với +CGPSINFO: lưu đúng ddmmyy / hhmmss như UTC (không áp NASA_NTP_TIMEZONE_PARAM).
+ * @param dateToken Chuỗi ngày theo định dạng ddmmyy
+ * @param timeToken Chuỗi giờ theo định dạng hhmmss
+ * @param out Con trỏ đến cấu trúc SCsysTime_t đầu ra
+ * @return 1 nếu thành công, 0 nếu that bai
+ */
+static int ParseDateTimeFromUrcTokens(const char *dateToken, const char *timeToken, SCsysTime_t *out)
+{
+    int day;
+    int mon;
+    int yy;
+    int hh;
+    int mm;
+    int ss;
+    int i;
+
+    if ((dateToken == NULL) || (timeToken == NULL) || (out == NULL))
+    {
+        return 0;
+    }
+
+    for (i = 0; i < 6; i++)
+    {
+        if (!IsDigitChar(dateToken[i]) || !IsDigitChar(timeToken[i]))
+        {
+            return 0;
+        }
+    }
+
+    day = Parse2Digits(dateToken);
+    mon = Parse2Digits(dateToken + 2);
+    yy = Parse2Digits(dateToken + 4);
+    hh = Parse2Digits(timeToken);
+    mm = Parse2Digits(timeToken + 2);
+    ss = Parse2Digits(timeToken + 4);
+
+    if ((day < 1) || (day > 31) ||
+        (mon < 1) || (mon > 12) ||
+        (hh > 23) || (mm > 59) || (ss > 59))
+    {
+        return 0;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->tm_year = 2000 + yy;
+    out->tm_mon = mon;
+    out->tm_mday = day;
+    out->tm_hour = hh;
+    out->tm_min = mm;
+    out->tm_sec = ss;
+    return 1;
+}
+
+/*
+ * +CGPSINFO: <lat DDMM.mmmmmm>,<N/S>,<lon DDDMM.mmmmmm>,<E/W>,<ddmmyy>,<hhmmss.ss>,
+ *            <altitude>,<speed>[,<course>][,...]
+ * Vĩ độ/kinh độ theo phút thập phân NMEA (độ = floor(giá_trị/100), phút = phần còn lại).
+ * Ngày/giờ (field 5–6) lưu vào s_lastGnssTime như UTC từ modem — không dùng tham số múi NTP.
+ */
+static int SplitCommaInPlace(char *line, char **fields, int maxFields)
+{
+    int n = 0;
+    int i;
+
+    if ((line == NULL) || (fields == NULL) || (maxFields <= 0))
+    {
+        return 0;
+    }
+
+    fields[n++] = line;
+    for (i = 0; (line[i] != '\0') && (n < maxFields); i++)
+    {
+        if (line[i] == ',')
+        {
+            line[i] = '\0';
+            fields[n++] = line + i + 1;
+        }
+    }
+    return n;
+}
+
+static int TryParseCgpsInfoUrc(const char *gpsUrc)
+{
+    const char *hdr;
+    char buf[256];
+    size_t copyLen;
+    char *fields[16];
+    int nf;
+    double latRaw;
+    double lonRaw;
+    int latDeg;
+    int lonDeg;
+    double latMin;
+    double lonMin;
+    double latDec;
+    double lonDec;
+    char ns;
+    char ew;
+    double altM;
+    double speed;
+    double course;
+
+    if (gpsUrc == NULL)
+    {
+        return 0;
+    }
+
+    hdr = strstr(gpsUrc, "+CGPSINFO:");
+    if (hdr == NULL)
+    {
+        return 0;
+    }
+
+    hdr += 10;
+    while ((*hdr == ' ') || (*hdr == '\t'))
+    {
+        hdr++;
+    }
+
+    copyLen = strlen(hdr);
+    if (copyLen >= sizeof(buf))
+    {
+        copyLen = sizeof(buf) - 1u;
+    }
+    memcpy(buf, hdr, copyLen);
+    buf[copyLen] = '\0';
+
+    nf = SplitCommaInPlace(buf, fields, (int)(sizeof(fields) / sizeof(fields[0])));
+    if (nf < 8)
+    {
+        return 0;
+    }
+
+    if (fields[0][0] == '\0')
+    {
+        return 0;
+    }
+
+    if ((fields[2][0] == '\0') || (fields[1][0] == '\0') || (fields[3][0] == '\0'))
+    {
+        return 0;
+    }
+
+    latRaw = strtod(fields[0], NULL);
+    lonRaw = strtod(fields[2], NULL);
+    ns = fields[1][0];
+    ew = fields[3][0];
+
+    if (!(((ns == 'N') || (ns == 'n') || (ns == 'S') || (ns == 's')) &&
+          ((ew == 'E') || (ew == 'e') || (ew == 'W') || (ew == 'w'))))
+    {
+        return 0;
+    }
+
+    latDeg = (int)(latRaw / 100.0);
+    latMin = latRaw - ((double)latDeg * 100.0);
+    latDec = (double)latDeg + (latMin / 60.0);
+    if ((ns == 'S') || (ns == 's'))
+    {
+        latDec = -latDec;
+    }
+
+    lonDeg = (int)(lonRaw / 100.0);
+    lonMin = lonRaw - ((double)lonDeg * 100.0);
+    lonDec = (double)lonDeg + (lonMin / 60.0);
+    if ((ew == 'W') || (ew == 'w'))
+    {
+        lonDec = -lonDec;
+    }
+
+    if (!ParseDateTimeFromUrcTokens(fields[4], fields[5], &s_lastGnssTime))
+    {
+        return 0;
+    }
+
+    altM = strtod(fields[6], NULL);
+    speed = strtod(fields[7], NULL);
+
+    s_lastLat = latDec;
+    s_lastLon = lonDec;
+    s_lastSpeedKph = speed;
+
+    if ((nf > 8) && (fields[8][0] != '\0'))
+    {
+        course = strtod(fields[8], NULL);
+        s_lastHeadingDeg = course;
+    }
+    else
+    {
+        s_lastHeadingDeg = 0.0;
+    }
+
+    if ((nf > 9) && (fields[9][0] != '\0'))
+    {
+        s_lastSatellites = atoi(fields[9]);
+    }
+    else
+    {
+        s_lastSatellites = 0;
+    }
+
+    s_hasGnssTime = 1;
+    s_lastGnssTimeTick = GetTickNow();
+    s_lastFixTick = GetTickNow();
+
+    sAPI_Debug("[GPS MAP] CGPSINFO lat_dd=%.7f lon_dd=%.7f alt_m=%.1f spd=%.3f hdg=%.1f sats=%d",
+               s_lastLat,
+               s_lastLon,
+               altM,
+               s_lastSpeedKph,
+               s_lastHeadingDeg,
+               s_lastSatellites);
+    sAPI_Debug("[GPS TIME] GNSS UTC (URC)=%04d-%02d-%02d %02d:%02d:%02d",
+               s_lastGnssTime.tm_year,
+               s_lastGnssTime.tm_mon,
+               s_lastGnssTime.tm_mday,
+               s_lastGnssTime.tm_hour,
+               s_lastGnssTime.tm_min,
+               s_lastGnssTime.tm_sec);
+
+    return 1;
+}
+
+/*
+ * Phân tích chuỗi URC từ sAPI_GnssInfoGet (+CGNSSINFO:)
+ * Định dạng phổ biến: +CGNSSINFO: <mode>,<GPS-SVs>,<GLONASS-SVs>,<BDS-SVs>,<lat>,<N/S>,<log>,<E/W>,<date>,<time>,<alt>,<speed>,<course>,...
+ * @param gpsUrc Chuỗi URC nhận được
+ * @return 1 nếu thành công, 0 nếu thất bại
+ */
+static int TryParseCgnssInfoUrc(const char *gpsUrc)
+{
+    const char *hdr;
+    char buf[256];
+    size_t copyLen;
+    char *fields[20];
+    int nf;
+    double latRaw;
+    double lonRaw;
+    int latDeg;
+    int lonDeg;
+    double latMin;
+    double lonMin;
+    double latDec;
+    double lonDec;
+    char ns;
+    char ew;
+    double altM;
+    double speed;
+    double course;
+
+    if (gpsUrc == NULL)
+        return 0;
+
+    hdr = strstr(gpsUrc, "+CGNSSINFO:");
+    if (hdr == NULL)
+        return 0;
+
+    hdr += 11; // Skip "+CGNSSINFO:"
+    while ((*hdr == ' ') || (*hdr == '\t'))
+        hdr++;
+
+    copyLen = strlen(hdr);
+    if (copyLen >= sizeof(buf))
+        copyLen = sizeof(buf) - 1u;
+    memcpy(buf, hdr, copyLen);
+    buf[copyLen] = '\0';
+
+    nf = SplitCommaInPlace(buf, fields, (int)(sizeof(fields) / sizeof(fields[0])));
+    if (nf < 2) 
+        return 0;
+
+    // Dù có tọa độ hay không, luôn cập nhật số lượng vệ tinh GPS (trường số 1)
+    if (fields[1][0] != '\0')
+    {
+        s_lastSatellites = atoi(fields[1]);
+    }
+    else
+    {
+        s_lastSatellites = 0;
+    }
+
+    if (nf < 13) // Cần ít nhất đến course (field 12) để parse tọa độ
+    {
+        s_lastSpeedKph = 0.0;
+        return 0;
+    }
+
+    // Tìm index của ký tự 'N' hoặc 'S' để làm mốc tham chiếu tọa độ
+    int ns_idx = -1;
+    for (int i = 3; i < 8 && i < nf; i++)
+    {
+        if ((fields[i][0] == 'N' || fields[i][0] == 'n' || fields[i][0] == 'S' || fields[i][0] == 's') && fields[i][1] == '\0')
+        {
+            ns_idx = i;
+            break;
+        }
+    }
+
+    // Nếu mất GPS hoặc không có tọa độ hợp lệ, reset tốc độ về 0 và dừng tại đây (giữ nguyên vị trí cũ)
+    if (ns_idx == -1 || ns_idx < 4 || (ns_idx + 7) >= nf)
+    {
+        s_lastSpeedKph = 0.0;
+        return 0;
+    }
+
+    int lat_idx = ns_idx - 1;
+    int lon_idx = ns_idx + 1;
+    int ew_idx = ns_idx + 2;
+    int date_idx = ns_idx + 3;
+    int time_idx = ns_idx + 4;
+    int alt_idx = ns_idx + 5;
+    int speed_idx = ns_idx + 6;
+    int course_idx = ns_idx + 7;
+
+    // Kiểm tra có dữ liệu tọa độ không
+    if (fields[lat_idx][0] == '\0' || fields[lon_idx][0] == '\0')
+    {
+        s_lastSpeedKph = 0.0;
+        return 0;
+    }
+
+    latRaw = strtod(fields[lat_idx], NULL);
+    ns = fields[ns_idx][0];
+    lonRaw = strtod(fields[lon_idx], NULL);
+    ew = fields[ew_idx][0];
+
+    if (!(((ns == 'N') || (ns == 'n') || (ns == 'S') || (ns == 's')) &&
+          ((ew == 'E') || (ew == 'e') || (ew == 'W') || (ew == 'w'))))
+    {
+        return 0;
+    }
+
+    latDeg = (int)(latRaw / 100.0);
+    latMin = latRaw - ((double)latDeg * 100.0);
+    latDec = (double)latDeg + (latMin / 60.0);
+    if ((ns == 'S') || (ns == 's'))
+        latDec = -latDec;
+
+    lonDeg = (int)(lonRaw / 100.0);
+    lonMin = lonRaw - ((double)lonDeg * 100.0);
+    lonDec = (double)lonDeg + (lonMin / 60.0);
+    if ((ew == 'W') || (ew == 'w'))
+        lonDec = -lonDec;
+
+    if (!ParseDateTimeFromUrcTokens(fields[date_idx], fields[time_idx], &s_lastGnssTime))
+        return 0;
+
+    altM = strtod(fields[alt_idx], NULL);
+    speed = strtod(fields[speed_idx], NULL);
+    course = strtod(fields[course_idx], NULL);
+
+    // --- BỘ LỌC NHIỄU TÍN HIỆU GPS ---
+    // Chỉ cập nhật vị trí và tốc độ khi vận tốc > 3 km/h duy trì liên tục trong 20s.
+    // Để tránh việc xe đang chạy bị đứng hình trên bản đồ nếu tốc độ rớt xuống < 3km/h trong 1-2s,
+    // ta cũng áp dụng thời gian chờ 20s trước khi xác nhận xe đã thực sự dừng (lọc cả 2 chiều).
+    static uint32_t s_speedAboveThresholdTick = 0;
+    static uint32_t s_speedBelowThresholdTick = 0;
+    static int s_isMoving = 0;
+
+    if (speed > 3.0)
+    {
+        s_speedBelowThresholdTick = 0; // Hủy bộ đếm dừng
+        if (s_speedAboveThresholdTick == 0)
+        {
+            s_speedAboveThresholdTick = GetTickNow();
+        }
+        else if ((GetTickNow() - s_speedAboveThresholdTick) >= (20 * SC_TICKS_PER_SECOND))
+        {
+            s_isMoving = 1; // Đã chạy > 3km/h đủ 20s
+        }
+    }
+    else
+    {
+        s_speedAboveThresholdTick = 0; // Hủy bộ đếm chạy
+        if (s_speedBelowThresholdTick == 0)
+        {
+            s_speedBelowThresholdTick = GetTickNow();
+        }
+        else if ((GetTickNow() - s_speedBelowThresholdTick) >= (20 * SC_TICKS_PER_SECOND))
+        {
+            s_isMoving = 0; // Đã dừng (<= 3km/h) đủ 20s
+        }
+    }
+
+    // Nếu chưa từng có tọa độ (lần fix đầu tiên sau khi khởi động), lấy luôn vị trí làm mốc
+    if (s_lastLat == 0.0 && s_lastLon == 0.0)
+    {
+        s_lastLat = latDec;
+        s_lastLon = lonDec;
+        s_lastHeadingDeg = course;
+        s_lastSpeedKph = 0.0;
+    }
+    else if (s_isMoving)
+    {
+        // Xe đang di chuyển thật sự -> cập nhật toàn bộ
+        s_lastLat = latDec;
+        s_lastLon = lonDec;
+        s_lastHeadingDeg = course;
+        s_lastSpeedKph = speed;
+    }
+    else
+    {
+        // Xe đang dừng hoặc nhiễu rác -> khóa vị trí, ép tốc độ về 0
+        s_lastSpeedKph = 0.0;
+    }
+
+    s_hasGnssTime = 1;
+    s_lastGnssTimeTick = GetTickNow();
+    s_lastFixTick = GetTickNow();
+
+    sAPI_Debug("[GNSS MAP] CGNSSINFO lat=%.7f lon=%.7f alt=%.1f spd=%.3f hdg=%.1f sats=%d (Moving:%d)",
+               s_lastLat, s_lastLon, altM, s_lastSpeedKph, s_lastHeadingDeg, s_lastSatellites, s_isMoving);
+
+    return 1;
+}
+
+/*
+ * Thử phân tích ngày và giờ GNSS từ chuỗi URC.
+ * Tìm kiếm mẫu như ,ddmmyy,hhmmss.s, trong URC.
+ * @param gpsUrc Chuỗi URC GNSS
+ * @param out Con trỏ đến cấu trúc SCsysTime_t đầu ra
+ * @return 1 nếu thành công, 0 nếu that bai
+ */
+static int TryParseGnssDateTimeFromUrc(const char *gpsUrc, SCsysTime_t *out)
+{
+    const char *p;
+
+    if ((gpsUrc == NULL) || (out == NULL))
+    {
+        return 0;
+    }
+
+    /*
+     * URC điển hình từ CGPSINFO/CGNSSINFO chứa:
+     * ...,ddmmyy,hhmmss.s,...
+     */
+    p = gpsUrc;
+    while ((*p != '\0') && (*(p + 13) != '\0'))
+    {
+        if ((p[0] == ',') &&
+            IsDigitChar(p[1]) && IsDigitChar(p[2]) && IsDigitChar(p[3]) &&
+            IsDigitChar(p[4]) && IsDigitChar(p[5]) && IsDigitChar(p[6]) &&
+            (p[7] == ',') &&
+            IsDigitChar(p[8]) && IsDigitChar(p[9]) && IsDigitChar(p[10]) &&
+            IsDigitChar(p[11]) && IsDigitChar(p[12]) && IsDigitChar(p[13]))
+        {
+            if (ParseDateTimeFromUrcTokens(p + 1, p + 8, out))
+            {
+                return 1;
+            }
+        }
+        p++;
+    }
+    return 0;
+}
+
+/*
+ * Trích xuất giá trị double tiếp theo từ con trỏ chuỗi.
+ * Tiến con trỏ qua số đã phân tích.
+ * @param p Con trỏ đến con trỏ chuỗi (được sửa đổi)
+ * @param out Con trỏ đến double đầu ra
+ * @return 1 nếu thành công, 0 nếu that bai
+ */
+static int ExtractNextDouble(const char **p, double *out)
+{
+    const char *s = *p;
+    char *end = NULL;
+    double v;
+
+    if ((p == NULL) || (out == NULL) || (s == NULL))
+    {
+        return 0;
+    }
+
+    /* Bỏ qua cho đến khi tìm thấy đầu số */
+    while (*s != '\0')
+    {
+        if ((*s == '+') || (*s == '-') || (*s == '.') || ((*s >= '0') && (*s <= '9')))
+        {
+            break;
+        }
+        s++;
+    }
+    if (*s == '\0')
+    {
+        *p = s;
+        return 0;
+    }
+
+    v = strtod(s, &end);
+    if (end == s)
+    {
+        *p = s + 1;
+        return 0;
+    }
+
+    *out = v;
+    *p = end;
+    return 1;
+}
+
+/*
+ * Cập nhật giá trị GPS từ chuỗi URC GNSS.
+ * Phân tích các giá trị số và cập nhật các biến GNSS toàn cục.
+ * @param gpsUrc Chuỗi URC GNSS
+ */
+static void TryUpdateGpsFromUrcString(const char *gpsUrc)
+{
+    /*
+     * +CGPSINFO: định dạng cố định SIMCom — parse riêng.
+     * URC khác: thử ngày giờ theo mẫu chung, rồi các token số theo thứ tự.
+     */
+    const char *p = gpsUrc;
+    double nums[12];
+    int n = 0;
+
+    if (gpsUrc == NULL)
+    {
+        return;
+    }
+    sAPI_Debug("[GPS RAW] %s", gpsUrc);
+
+    if (TryParseCgnssInfoUrc(gpsUrc))
+    {
+        return;
+    }
+
+    if (TryParseCgpsInfoUrc(gpsUrc))
+    {
+        return;
+    }
+
+    if (TryParseGnssDateTimeFromUrc(gpsUrc, &s_lastGnssTime))
+    {
+        s_hasGnssTime = 1;
+        s_lastGnssTimeTick = GetTickNow();
+        sAPI_Debug("[GPS TIME] GNSS UTC (URC)=%04d-%02d-%02d %02d:%02d:%02d",
+                   s_lastGnssTime.tm_year,
+                   s_lastGnssTime.tm_mon,
+                   s_lastGnssTime.tm_mday,
+                   s_lastGnssTime.tm_hour,
+                   s_lastGnssTime.tm_min,
+                   s_lastGnssTime.tm_sec);
+    }
+
+    memset(nums, 0, sizeof(nums));
+    while ((n < (int)(sizeof(nums) / sizeof(nums[0]))) && ExtractNextDouble(&p, &nums[n]))
+    {
+        n++;
+    }
+
+    if (n >= 2)
+    {
+        /* Most common: lat, lon, speed, course, sats... */
+        s_lastLat = nums[0];
+        s_lastLon = nums[1];
+    }
+    if (n >= 3)
+    {
+        s_lastSpeedKph = nums[2];
+    }
+    if (n >= 4)
+    {
+        s_lastHeadingDeg = nums[3];
+    }
+    if (n >= 5)
+    {
+        s_lastSatellites = (int)nums[4];
+    }
+
+    s_lastFixTick = GetTickNow();
+}
+
+/*
+ * Hàm task cho listener URC GNSS.
+ * Lắng nghe các thông điệp URC liên quan đến GNSS và xử lý chúng.
+ * @param argv Tham số không sử dụng
+ */
+static void sTask_GnssUrcListener(void *argv)
+{
+    (void)argv;
+    for (;;)
+    {
+        SIM_MSG_T msg = {0};
+        if (s_gnssUrcMsgQ == NULL)
+        {
+            sAPI_TaskSleep(200);
+            continue;
+        }
+        if (sAPI_MsgQRecv(s_gnssUrcMsgQ, &msg, SC_SUSPEND) != SC_SUCCESS)
+        {
+            continue;
+        }
+        if ((msg.msg_id == SRV_URC) && (msg.arg1 == SC_URC_GNSS_MASK) && (msg.arg3 != NULL))
+        {
+            sAPI_Debug("[GPS URC] msg_id=%u arg1=%d arg2=%d raw=%s",
+                       (unsigned)msg.msg_id,
+                       (int)msg.arg1,
+                       (int)msg.arg2,
+                       (const char *)msg.arg3);
+            if ((msg.arg2 == SC_URC_GPS_INFO) || (msg.arg2 == SC_URC_GNSS_INFO))
+            {
+                TryUpdateGpsFromUrcString((const char *)msg.arg3);
+            }
+        }
+        if (msg.arg3 != NULL)
+        {
+            sAPI_Free(msg.arg3);
+            msg.arg3 = NULL;
+        }
+    }
+}
+
+/*
+ * Đảm bảo task listener URC GNSS được khởi động.
+ * Tạo hàng đợi thông điệp, đăng ký URC, bật GNSS, và khởi động task nếu chưa chạy.
+ */
+static void GnssUrcListenerEnsureStarted(void)
+{
+    int ret;
+
+    if (s_gnssUrcTaskRef != NULL)
+    {
+        return;
+    }
+
+    if (s_gnssUrcMsgQ == NULL)
+    {
+        if (sAPI_MsgQCreate(&s_gnssUrcMsgQ, "nasa_gnss_q", sizeof(SIM_MSG_T), 10, SC_FIFO) != SC_SUCCESS)
+        {
+            s_gnssUrcMsgQ = NULL;
+            return;
+        }
+        ret = sAPI_UrcRefRegister(s_gnssUrcMsgQ, SC_URC_GNSS_MASK);
+        sAPI_Debug("[GPS API] sAPI_UrcRefRegister(mask=0x%X) ret=%d", SC_URC_GNSS_MASK, ret);
+    }
+
+    /* Power on GNSS and request periodic GPS info URC (1s). */
+    ret = (int)sAPI_GnssPowerStatusSet(SC_GNSS_POWER_ON);
+    sAPI_Debug("[GPS API] sAPI_GnssPowerStatusSet(ON) ret=%d", ret);
+
+    ret = (int)sAPI_GnssStartMode(SC_GNSS_START_COLD);
+    sAPI_Debug("[GPS API] sAPI_GnssStartMode(COLD) ret=%d", ret);
+
+    ret = (int)sAPI_GnssInfoGet(1);
+    sAPI_Debug("[GPS API] sAPI_GnssInfoGet(period=1) ret=%d", ret);
+
+    if (sAPI_TaskCreate(&s_gnssUrcTaskRef,
+                        s_gnssUrcTaskStack,
+                        sizeof(s_gnssUrcTaskStack),
+                        125,
+                        (char *)"nasa_gnss_urc",
+                        sTask_GnssUrcListener,
+                        NULL) != SC_SUCCESS)
+    {
+        s_gnssUrcTaskRef = NULL;
+    }
+}
+
+/*
+ * Xây dựng chuỗi ngày-giờ dia phuong từ thời gian hệ thống.
+ * Sau khi dong bộ NTP với tham số múi giờ trong SC_NTP_OP_SET, GetSysLocalTime trả về giờ dia phuong đã cấu hình.
+ * @param dateTime Bộ đệm đầu ra cho chuỗi ngày-giờ
+ * @param dateTimeSize Kích thước bộ đệm đầu ra
+ */
+static void BuildDateTimeAutoFallback(char *dateTime, uint32_t dateTimeSize)
+{
+    t_rtc rtc;
+
+    if ((dateTime == NULL) || (dateTimeSize == 0))
+    {
+        return;
+    }
+
+    // A76xx_Series_APIs: Lấy thời gian trực tiếp từ phần cứng RTC.
+    // RTC sẽ được tự động cập nhật bởi mạng (NITZ) hoặc vệ tinh (GNSS) mà không cần can thiệp NTP.
+    sAPI_GetRealTimeClock(&rtc);
+
+    // Kiểm tra thời gian hợp lệ (khi đã bắt được mạng hoặc GNSS, năm sẽ >= 2020)
+    if (rtc.tm_year >= 2020 && rtc.tm_year <= 2100)
+    {
+        (void)snprintf(dateTime, dateTimeSize, "%04d-%02d-%02d %02d:%02d:%02d",
+                       rtc.tm_year, rtc.tm_mon, rtc.tm_mday, rtc.tm_hour, rtc.tm_min, rtc.tm_sec);
+    }
+    else
+    {
+        (void)snprintf(dateTime, dateTimeSize, "0000-00-00 00:00:00");
+    }
+}
+
+/*
+ * Bật NITZ (Network Identity and Time Zone) từ mạng.
+ * Bật cập nhật thời gian được cung cấp bởi mạng để ghi trực tiếp vào RTC.
+ */
+static void NitzEnableFromNetwork(void)
+{
+    unsigned int ret;
+
+    if (s_nitzEnabled)
+    {
+        return;
+    }
+
+    /* Bật cập nhật thời gian được cung cấp bởi mạng (NITZ/CTZU). */
+    ret = sAPI_NetworkSetCtzu(NASA_NITZ_ENABLE_VALUE);
+    sAPI_Debug("[NITZ] sAPI_NetworkSetCtzu(%d) ret=%u", NASA_NITZ_ENABLE_VALUE, ret);
+    if (ret == 0)
+    {
+        s_nitzEnabled = 1;
+    }
+}
+
+/* Tham chiếu task cho task báo cáo NASA 10 giây */
+static sTaskRef s_nasaReportTaskRef = NULL;
+/* Bộ nhớ stack cho task báo cáo NASA */
+static UINT8 s_nasaReportTaskStack[1024 * 6];
+
+/*
+ * Xây dựng gói tin Login (Frame 1)
+ */
+static void BuildLoginFrame(char *out_buf, size_t size, const char *msgId, const char *dateTime, const char *imei, const char *iccid, const char *licensePlate, const char *hwCode, const char *fwCode)
+{
+    char payload[256] = {0};
+    (void)snprintf(payload, sizeof(payload), "!NASA,1,%s,%s,%s,%s,%s,%s,%s,R-3.0",
+                   msgId, dateTime, imei, iccid, licensePlate, hwCode, fwCode);
+    uint32_t checksum = Buffer_GetChecksum((const uint8_t *)payload, (uint32_t)strlen(payload));
+    (void)snprintf(out_buf, size, "%s*%lu\r\n", payload, (unsigned long)checksum);
+}
+
+/*
+ * Xây dựng gói tin Tracking (Frame 2)
+ */
+static void BuildTrackingFrame(char *out_buf, size_t size, const char *msgId, const char *dateTime, double lon, double lat, double speed, UINT8 csq, int sats, double totalKm, double heading)
+{
+    char payload[256] = {0};
+    (void)snprintf(payload, sizeof(payload), "!NASA,2,%s,%s,%.6f,%.6f,%.1f,,%u,%d,%.3f,%.1f,12.5,0,0,0",
+                   msgId, dateTime, lon, lat, speed, (unsigned)csq, sats, totalKm, heading);
+    uint32_t checksum = Buffer_GetChecksum((const uint8_t *)payload, (uint32_t)strlen(payload));
+    (void)snprintf(out_buf, size, "%s*%lu\r\n", payload, (unsigned long)checksum);
+}
+
+/*
+ * Hàm task cho báo cáo NASA 10 giây.
+ * Định kỳ xây dựng và chuẩn bị frame đăng nhập và theo dõi.
+ * @param argv Tham số không sử dụng
+ */
+static void sTask_NasaReport10s(void *argv)
+{
+    const char *hardwareCode = "HW-A7620-V1";
+    const char *firmwareCode = "FW-220329";
+    INT32 pdp_id = 1;
+
+    (void)argv;
+
+    for (;;)
+    {
+        char dateTime[40] = {0};
+        char deviceImei[32] = {0};
+        char simIccid[32] = {0};
+        char messageId[16] = {0};
+        UINT8 csq = 0;
+        uint32_t nowTick;
+        uint32_t dtTick;
+        double deltaHours;
+
+        /* GNSS listener + URC trước: để có fix/time từ GPS khi chọn nguồn thời gian và khi ghép tracking. */
+        GnssUrcListenerEnsureStarted();
+
+        BuildDateTimeAutoFallback(dateTime, sizeof(dateTime));
+
+        if (sAPI_SysGetImei(deviceImei) != 0)
+        {
+            (void)snprintf(deviceImei, sizeof(deviceImei), "UNKNOWN_IMEI");
+        }
+        if (sAPI_SysGetIccid(simIccid) != SC_SIM_RETURN_SUCCESS)
+        {
+            (void)snprintf(simIccid, sizeof(simIccid), "UNKNOWN_SIM");
+        }
+
+        nowTick = GetTickNow();
+        dtTick = (nowTick - s_lastFixTick);
+        deltaHours = ((double)dtTick / (double)SC_TICKS_PER_SECOND) / 3600.0;
+        if ((s_lastFixTick != 0) && (deltaHours > 0.0) && (deltaHours < 1.0))
+        {
+            /* Very lightweight odometer estimation if GPS reports speed. */
+            s_totalKm += (s_lastSpeedKph * deltaHours);
+        }
+
+        (void)sAPI_NetworkGetCsq(&csq);
+
+        /* Tạo message ID tăng dần */
+        (void)snprintf(messageId, sizeof(messageId), "%03lu", (unsigned long)s_messageIdNum);
+
+        /* --- XỬ LÝ MÁY TRẠNG THÁI TCP/IP --- */
+        switch (s_nasaState)
+        {
+            case STATE_INIT:
+                sAPI_Debug("[State 1: Init] Activating PDP...");
+                if (sAPI_TcpipPdpActive(pdp_id, 1) == SC_TCPIP_SUCCESS)
+                {
+                    sAPI_Debug("[Init] PDP activated successfully");
+                    s_nasaState = STATE_CONNECT;
+                }
+                else
+                {
+                    sAPI_Debug("[Init] PDP activation failed, retrying later");
+                    s_nasaState = STATE_ERROR_RETRY;
+                }
+                break;
+
+            case STATE_CONNECT:
+            {
+                sAPI_Debug("[State 2: Connect] Creating socket & connecting tcp.rovigps.vn:2598 ...");
+                SChostent *host = sAPI_TcpipGethostbyname("tcp.rovigps.vn");
+                if (host == NULL)
+                {
+                    sAPI_Debug("[Connect] DNS resolution failed");
+                    s_nasaState = STATE_ERROR_RETRY;
+                    break;
+                }
+
+                s_tcpSocketFd = sAPI_TcpipSocket(SC_AF_INET, SC_SOCK_STREAM, 0);
+                if (s_tcpSocketFd < 0)
+                {
+                    sAPI_Debug("[Connect] Socket creation failed");
+                    s_nasaState = STATE_ERROR_RETRY;
+                    break;
+                }
+
+                SCsockAddrIn server;
+                server.sin_family = SC_AF_INET;
+                server.sin_port = sAPI_TcpipHtons(2598);
+                server.sin_addr.s_addr = *(UINT32 *)host->h_addr_list[0];
+
+                if (sAPI_TcpipConnect(s_tcpSocketFd, (SCsockAddr*)&server, sizeof(SCsockAddrIn)) != 0)
+                {
+                    sAPI_Debug("[Connect] TCP Connect failed");
+                    s_nasaState = STATE_ERROR_RETRY;
+                }
+                else
+                {
+                    sAPI_Debug("[Connect] Connect successful");
+                    s_nasaState = STATE_LOGIN;
+                }
+                break;
+            }
+
+            case STATE_LOGIN:
+            {
+                BuildLoginFrame(login, sizeof(login), messageId, dateTime, deviceImei, simIccid, s_licensePlate, hardwareCode, firmwareCode);
+
+                sAPI_Debug("[State 3: Login] Sending Frame 1 (ID: %s)...", messageId);
+                sAPI_Debug("[Login Payload] %s", login);
+                
+                int ret = sAPI_TcpipSend(s_tcpSocketFd, (INT8*)login, strlen(login), 0);
+                if (ret < 0)
+                {
+                    sAPI_Debug("[Login] Send error");
+                    s_nasaState = STATE_ERROR_RETRY;
+                    break;
+                }
+
+                s_messageIdNum++; // Tăng Message ID sau khi gửi
+
+                // Bỏ qua bước chờ Server phản hồi (!NASA,1,1) theo yêu cầu.
+                // Nếu gửi hàm Login (Frame 1) không báo lỗi mạng, chuyển luôn sang Tracking định kỳ.
+                sAPI_Debug("[Login] Send successful. Switching to Tracking state.");
+                s_nasaState = STATE_TRACKING;
+                
+                break;
+            }
+
+            case STATE_TRACKING:
+            {
+                BuildTrackingFrame(tracking, sizeof(tracking), messageId, dateTime, s_lastLon, s_lastLat, s_lastSpeedKph, csq, s_lastSatellites, s_totalKm, s_lastHeadingDeg);
+
+                sAPI_Debug("[State 4: Tracking] Sending Tracking... (ID: %s)", messageId);
+                sAPI_Debug("[Tracking Payload] %s", tracking);
+                
+                int ret = sAPI_TcpipSend(s_tcpSocketFd, (INT8*)tracking, strlen(tracking), 0);
+                if (ret < 0)
+                {
+                    sAPI_Debug("[Tracking] Send error, reconnecting");
+                    s_nasaState = STATE_ERROR_RETRY;
+                }
+                else
+                {
+                    s_messageIdNum++; // Tăng Message ID sau khi gửi thành công
+                }
+                break;
+            }
+
+            case STATE_ERROR_RETRY:
+                sAPI_Debug("[State 5: Error/Retry] Closing socket, wait 30s...");
+                if (s_tcpSocketFd >= 0)
+                {
+                    sAPI_TcpipClose(s_tcpSocketFd);
+                    s_tcpSocketFd = -1;
+                }
+                sAPI_TaskSleep(30 * SC_TICKS_PER_SECOND);
+                s_nasaState = STATE_CONNECT; // Bắt đầu lại ở bước Connect
+                continue; // Bỏ qua Sleep định kỳ ở cuối vòng lặp, quay lại trạng thái mới ngay
+        }
+
+        /* Tạm dừng 10s cho vòng báo cáo tiếp theo (nếu không phải trạng thái Error/Retry) */
+        if (s_nasaState != STATE_ERROR_RETRY) {
+            sAPI_TaskSleep((UINT32)NASA_REPORT_PERIOD_SEC * SC_TICKS_PER_SECOND);
+        }
+    }
+}
+
+/*
+ * Điểm vào ứng dụng chính.
+ * Khởi tạo API, chạy demo, dong bộ NTP, và khởi động task báo cáo NASA.
+ * @param argv Con trỏ bảng API
+ */
+static void Application(void *argv)
+{
+    unsigned long *apiTable = (unsigned long *)argv;
+
+    if (apiTable != NULL)
+    {
+        get_sAPI(apiTable);
+        sAPI_Debug("sc_Init thành công...");
+    }
+
+    sAPI_TaskSleep(5 * 200);
+    sAPI_Debug("sAPI_Malloc:%p", sAPI_Malloc);
+    sAPI_Debug("sAPI_Debug OK...");
+    sAPI_Debug("helloworld...");
+
+    /* Bật sớm NITZ để RTC dia phuong cập nhật nhanh trước khi NTP/GNSS chạy lâu. */
+    sAPI_NetworkInit();
+    NitzEnableFromNetwork();
+
+    /* Bật sớm GNSS để nhanh chóng bắt được vệ tinh và có tọa độ / thời gian */
+    GnssUrcListenerEnsureStarted();
+
+    sAPP_HelloWorldDemo();
+
+    if (s_nasaReportTaskRef == NULL)
+    {
+        if (sAPI_TaskCreate(&s_nasaReportTaskRef,
+                            s_nasaReportTaskStack,
+                            sizeof(s_nasaReportTaskStack),
+                            120,
+                            (char *)"nasa_10s",
+                            sTask_NasaReport10s,
+                            NULL) != SC_SUCCESS)
+        {
+            sAPI_Debug("[NASA 10s] tạo task that bai");
+            s_nasaReportTaskRef = NULL;
+        }
+    }
+}
+
+/* Mục đăng ký ứng dụng được đặt trong section .appRegTable */
+appRegItem_t helloworldapp_entry _appRegTable_attr_ = {.app_entry = Application};
